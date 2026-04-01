@@ -1,0 +1,206 @@
+name: wf_data_lake_pipeline
+description: Data Lake ELT Pipeline — Staging/Bronze → Master/Silver → Reporting/Gold
+global_properties_path: global.properties
+git_config:
+  enabled: true
+  repository: https://gitlab.example.com/data-team/pipeline-scripts.git
+  reference: main
+  use_token: true
+  token: ${GIT_TOKEN}
+schedule:
+  frequency: 0 1 * * *
+  end: 2030-12-31T23:59
+  timezone: America/Sao_Paulo
+  status: RUNNING
+  execution: FIFO
+properties:
+  nameNode: hdfs://nameservice1
+  jobTracker: yarnRM
+  oozie.use.system.libpath: 'True'
+  security_enabled: 'True'
+  dryrun: 'False'
+  wf_application_path: /user/oozie/workflows/data_lake_pipeline
+  oozie_url: http://oozie-server.example.com:11000/oozie
+env_vars:
+  BI_AMBIENTE: prod
+  SPARK_HOME: /opt/spark
+  JAVA_HOME: /usr/lib/jvm/java-11
+credentials:
+  hcat:
+    type: hcat
+    properties:
+      hcat.metastore.uri: thrift://metastore.example.com:9083
+      hcat.metastore.principal: hive/metastore.example.com@KDC.EXAMPLE.COM
+  hive2:
+    type: hive2
+    properties:
+      hive2.jdbc.url: >-
+        jdbc:hive2://hiveserver.example.com:10016/default;ssl=true;sslTrustStore=/var/lib/cloudera-scm-agent/agent-cert/cm-auto-global_truststore.jks;trustStorePassword=${HIVE_TRUSTSTORE_PWD}
+      hive2.server.principal: hive/hiveserver.example.com@KDC.EXAMPLE.COM
+workflow:
+  kill:
+    name: kill_notify
+    email:
+      to:
+        - data-ops@example.com
+      subject: '[FALHA] Pipeline ${wf:name()} (${coord:nominalTime()})'
+      cc:
+        - data-team@example.com
+  actions:
+    - name: extract_staging
+      type: git_shell_script
+      description: Extrai dados brutos do sistema de origem para a camada staging
+      script: staging/extract_raw_data.sh
+      ref: main
+      parameters:
+        - PARTITION_DATE=${coord:nominalTime()}
+        - ENV=${BI_AMBIENTE}
+      files: []
+      resources: []
+      env_vars:
+        SPARK_DRIVER_MEMORY: 4g
+      capture_output: false
+      retry_max: 2
+      retry_interval: 5
+      retry_policy: periodic
+      ok: bronze_fork
+      error: kill_notify
+    - name: bronze_fork
+      type: fork
+      paths:
+        - bronze_customers
+        - bronze_orders
+        - bronze_products
+    - name: bronze_customers
+      type: hive_script
+      description: Carrega dados de clientes na camada bronze
+      script: /user/oozie/scripts/bronze/load_customers.hql
+      credentials:
+        - hcat
+        - hive2
+      parameters:
+        - PARTITION_DATE=${coord:nominalTime()}
+        - TARGET_DB=bronze
+      files: []
+      retry_max: 3
+      retry_interval: 10
+      retry_policy: periodic
+      ok: bronze_join
+      error: kill_notify
+    - name: bronze_orders
+      type: hive_script
+      description: Carrega dados de pedidos na camada bronze
+      script: /user/oozie/scripts/bronze/load_orders.hql
+      credentials:
+        - hcat
+        - hive2
+      parameters:
+        - PARTITION_DATE=${coord:nominalTime()}
+        - TARGET_DB=bronze
+      files: []
+      retry_max: 3
+      retry_interval: 10
+      retry_policy: periodic
+      ok: bronze_join
+      error: kill_notify
+    - name: bronze_products
+      type: hive_script
+      description: Carrega dados de produtos na camada bronze
+      script: /user/oozie/scripts/bronze/load_products.hql
+      credentials:
+        - hcat
+        - hive2
+      parameters:
+        - PARTITION_DATE=${coord:nominalTime()}
+        - TARGET_DB=bronze
+      files: []
+      ok: bronze_join
+      error: kill_notify
+    - name: bronze_join
+      type: join
+      to: quality_check
+    - name: quality_check
+      type: git_shell_script
+      description: Valida qualidade dos dados na camada bronze antes de prosseguir
+      script: quality/check_bronze.sh
+      ref: main
+      parameters:
+        - PARTITION_DATE=${coord:nominalTime()}
+        - FAIL_ON_ERROR=true
+      files: []
+      resources: []
+      env_vars: {}
+      capture_output: false
+      retry_max: 1
+      retry_interval: 5
+      retry_policy: periodic
+      ok: silver_fork
+      error: kill_notify
+    - name: silver_fork
+      type: fork
+      paths:
+        - silver_customer_profile
+        - silver_order_summary
+    - name: silver_customer_profile
+      type: hive_script
+      description: Constrói perfil consolidado de clientes na camada silver
+      script: /user/oozie/scripts/silver/customer_profile.hql
+      credentials:
+        - hcat
+        - hive2
+      parameters:
+        - PARTITION_DATE=${coord:nominalTime()}
+        - SOURCE_DB=bronze
+        - TARGET_DB=silver
+      files: []
+      ok: silver_join
+      error: kill_notify
+    - name: silver_order_summary
+      type: hive_script
+      description: Agrega sumário de pedidos na camada silver
+      script: /user/oozie/scripts/silver/order_summary.hql
+      credentials:
+        - hcat
+        - hive2
+      parameters:
+        - PARTITION_DATE=${coord:nominalTime()}
+        - SOURCE_DB=bronze
+        - TARGET_DB=silver
+      files: []
+      ok: silver_join
+      error: silver_join
+    - name: silver_join
+      type: join
+      to: gold_reporting
+    - name: gold_reporting
+      type: hive_script
+      description: Constrói tabelas de reporting na camada gold para consumo de BI
+      script: /user/oozie/scripts/gold/build_reporting_tables.hql
+      credentials:
+        - hcat
+        - hive2
+      parameters:
+        - PARTITION_DATE=${coord:nominalTime()}
+        - SOURCE_DB=silver
+        - TARGET_DB=gold
+      files: []
+      retry_max: 2
+      retry_interval: 15
+      retry_policy: periodic
+      ok: notify_success
+      error: kill_notify
+    - name: notify_success
+      type: email
+      description: Notifica o time sobre conclusão bem-sucedida do pipeline
+      to: data-ops@example.com
+      cc: data-team@example.com
+      subject: '[OK] Pipeline ${wf:name()} concluído (${coord:nominalTime()})'
+      body: |
+        O pipeline de dados foi executado com sucesso.
+
+        Workflow: ${wf:name()}
+        Job ID:   ${wf:id()}
+        Data:     ${coord:nominalTime()}
+        Ambiente: ${BI_AMBIENTE}
+      ok: End
+      error: kill_notify

@@ -1,0 +1,42 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build-all-dev",
+      "type": "shell",
+      "command": "npm run build:dev",
+      "options": { "cwd": "${workspaceFolder}/extension" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "reinstall-extension",
+      "type": "shell",
+      "command": "npm run reinstall",
+      "options": { "cwd": "${workspaceFolder}/extension" },
+      "group": "build",
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "watch-all",
+      "type": "shell",
+      "command": "npm run watch",
+      "options": { "cwd": "${workspaceFolder}/extension" },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "webpack",
+        "pattern": { "regexp": "ERROR" },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "webpack is watching",
+          "endsPattern": "compiled"
+        }
+      }
+    }
+  ]
+}
